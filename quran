@@ -1,0 +1,261 @@
+"""
+app_streamlit.py
+تطبيق Streamlit متكامل:
+- تشغيل صوت القارئ من ملفات محلية (الحصري)
+- عرض نص الآية بخط عثماني (من ملف TTF)
+- تسجيل صوت الطالب عبر المايك
+- مقارنة (MFCC + DTW) ودرجة توافق
+- ملاحظات تجويد بسيطة (مد/غنة/تفخيم)
+- مقارنة مخارج الحروف تقريبية عبر formants (Parselmouth)
+"""
+
+import os, io, tempfile, math
+import numpy as np
+import streamlit as st
+import librosa, librosa.display
+import matplotlib.pyplot as plt
+from scipy.signal import medfilt
+from audiorecorder import audiorecorder   # streamlit-audiorecorder
+from bidi.algorithm import get_display
+import arabic_reshaper
+from PIL import Image, ImageDraw, ImageFont
+
+# حاول استيراد parselmouth، وإلا سنعلم المستخدم
+try:
+    import parselmouth
+    PARSELMOUTH_OK = True
+except Exception:
+    PARSELMOUTH_OK = False
+
+# إعدادات
+SR = 22050
+N_FFT = 2048
+HOP = 512
+N_MFCC = 20
+AUDIO_DIR = os.path.join("audio", "husary")
+UTHMANI_TTF = os.path.join("fonts", "uthmani.ttf")  # ضع ملف الخط هنا
+
+# معلومات السور والأياو (مبسطة لواجهة الاختيار)
+SURAH_NAMES = ["الفاتحة","البقرة","آل عمران","النساء","المائدة","الأنعام","الأعراف",
+               "الأنفال","التوبة","يونس","هود","يوسف","الرعد","إبراهيم","الحجر",
+               "النحل","الإسراء","الكهف","مريم","طه","الأنبياء","الحج","المؤمنون",
+               "النور","الفرقان","الشعراء","النمل","القصص","العنكبوت","الروم","لقمان",
+               "السجدة","الأحزاب","سبأ","فاطر","يس","الصافات","ص","الزمر","غافر",
+               "فصلت","الشورى","الزخرف","الدخان","الجاثية","الأحقاف","محمد","الفتح",
+               "الحجرات","ق","الذاريات","الطور","النجم","القمر","الرحمن","الواقعة",
+               "الحديد","المجادلة","الحشر","الممتحنة","الصف","الجمعة","المنافقون",
+               "التغابن","الطلاق","التحريم","الملك","القلم","الحاقة","المعارج","نوح",
+               "الجن","المزمل","المدثر","القيامة","الإنسان","المرسلات","النبأ","النازعات",
+               "عبس","التكوير","الانفطار","المطففين","الانشقاق","البروج","الطارق",
+               "الأعلى","الغاشية","الفجر","البلد","الشمس","الليل","الضحى","الشرح",
+               "التين","العلق","القدر","البينة","الزلزلة","العاديات","القارعة",
+               "التكاثر","العصر","الهمزة","الفيل","قريش","الماعون","الكوثر","الكافرون",
+               "النصر","المسد","الإخلاص","الفلق","الناس"]
+
+# عدد آيات كل سورة (قائمة مختصرة - استخدمها كما هي أو عدّلها)
+AYAH_COUNT = [7,286,200,176,120,165,206,75,129,109,123,111,43,52,99,128,111,110,98,135,112,78,118,64,77,227,93,88,69,60,34,30,73,54,45,83,182,88,75,85,54,53,89,59,37,35,38,29,18,45,60,49,62,55,78,96,29,22,24,13,14,11,11,18,12,12,30,52,52,44,28,28,20,56,40,31,50,40,46,42,29,19,36,25,22,17,19,26,30,20,15,21,11,8,8,19,5,8,8,11,11,8,3,9,5,4,7,3,6]
+
+st.set_page_config(page_title="Quran Tutor (Husary)", layout="wide")
+st.title("📖 Quran Tutor — تشغيل الحصري + تسجيل ومقارنة")
+
+# ---------------- UI: اختيار السورة والآية ----------------
+col1, col2 = st.columns([2,1])
+with col1:
+    surah_num = st.selectbox("اختر السورة:", list(range(1, 115)),
+                             format_func=lambda x: f"{x}. {SURAH_NAMES[x-1]}")
+with col2:
+    ayah_num = st.number_input("رقم الآية:", min_value=1, max_value=AYAH_COUNT[surah_num-1], value=1)
+
+# عرض نص الآية بالخط العثماني (إذا توفر الخط)
+st.subheader("🕋 نص الآية (الخط العثماني)")
+# نحاول تحميل النص من ملف Uthmani إذا عندك مكتبة نص أو ملف؛ هنا سنعرض نصاً بادخال يدوي أو placeholder.
+# لتجهيز عرض حقيقي: ضع ملف نصوص الآيات أو استخدم مكتبة quran-uthmani ثم اظهر النص.
+# هنا سنعرض placeholder مع امكانية إدخال الآية يدوياً:
+manual_ayah = st.text_area("إدخِل نص الآية (أو انسخه من المصحف):", height=80)
+
+def render_arabic_text_to_image(text, font_path=UTHMANI_TTF, font_size=48, img_width=900):
+    # يستعمل arabic_reshaper + python-bidi + PIL لرسم النص العربي بشكل صحيح
+    try:
+        reshaped = arabic_reshaper.reshape(text)
+        bidi_text = get_display(reshaped)
+        font = ImageFont.truetype(font_path, font_size)
+    except Exception as e:
+        # إذا فشل تحميل الخط نستخدم خط افتراضي
+        bidi_text = text
+        font = ImageFont.load_default()
+    # حساب ارتفاع الصورة بناء على طول النص
+    lines = bidi_text.split("\n")
+    line_h = font.getsize("م")[1] + 6
+    img_h = line_h * max(1, len(lines)) + 20
+    img = Image.new("RGBA", (img_width, img_h), (255,255,255,0))
+    draw = ImageDraw.Draw(img)
+    y = 10
+    for line in lines:
+        w, h = draw.textsize(line, font=font)
+        draw.text(((img_width - w)//2, y), line, fill=(0,0,0), font=font)
+        y += line_h
+    return img
+
+if manual_ayah.strip() != "":
+    img = render_arabic_text_to_image(manual_ayah, font_path=UTHMANI_TTF, font_size=44)
+    st.image(img, use_column_width=True)
+else:
+    st.info("اكتب نص الآية أعلاه حتى يظهر بالخط العثماني (أدخل النص من المصحف أو انسخه).")
+
+# ---------------- تشغيل صوت الحصري من الملفات المحلية ----------------
+st.subheader("🔊 تشغيل تلاوة الحصري (من جهازك)")
+audio_path = os.path.join(AUDIO_DIR, f"{surah_num:03d}{ayah_num:03d}.mp3")
+if st.button("▶️ تشغيل تلاوة الحصري"):
+    if os.path.exists(audio_path):
+        st.audio(audio_path, format="audio/mp3")
+    else:
+        st.error(f"لم أجد الملف: {audio_path}")
+
+# ---------------- تسجيل المتعلم من المايك ----------------
+st.subheader("🎤 تسجيل المتعلم (من الميكروفون)")
+st.markdown("اضغط زر التسجيل بالأسفل، وبعد الانتهاء اضغط إيقاف. يمكنك إعادة التسجيل عدة مرات.")
+
+audio_bytes = audiorecorder("🔴 ابدأ/أوقف التسجيل", "⏹️ إيقاف")
+if len(audio_bytes) > 0:
+    # نحصل على بيانات WAV
+    wav_bytes = audio_bytes.export().read()
+    st.audio(wav_bytes, format="audio/wav")
+
+    # حفظ مؤقت لملف المتعلم
+    tmpfile = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+    tmpfile.write(wav_bytes)
+    tmpfile.flush()
+    learner_path = tmpfile.name
+
+    # قراءة ملف القارئ المحلي (الحصري) إن وجد
+    if os.path.exists(audio_path):
+        # تحميل الإشارتين بواسطة librosa
+        y_ref, sr_ref = librosa.load(audio_path, sr=SR)
+        y_learn, sr_learn = librosa.load(learner_path, sr=SR)
+
+        # تطبيع وتقليم
+        y_ref, _ = librosa.effects.trim(y_ref, top_db=25)
+        y_learn, _ = librosa.effects.trim(y_learn, top_db=25)
+        if np.max(np.abs(y_ref))>0: y_ref = y_ref / np.max(np.abs(y_ref))
+        if np.max(np.abs(y_learn))>0: y_learn = y_learn / np.max(np.abs(y_learn))
+
+        # ==== عرض الموجات ====
+        fig, ax = plt.subplots(2,1, figsize=(10,5))
+        librosa.display.waveshow(y_ref, sr=SR, ax=ax[0], color="navy")
+        ax[0].set_title("موجة القارئ (الحصري)")
+        librosa.display.waveshow(y_learn, sr=SR, ax=ax[1], color="darkred")
+        ax[1].set_title("موجة المتعلم")
+        st.pyplot(fig)
+
+        # ==== حساب MFCC + DTW (تشابه) ====
+        def features(y):
+            mfcc = librosa.feature.mfcc(y=y, sr=SR, n_mfcc=N_MFCC, n_fft=N_FFT, hop_length=HOP)
+            d1 = librosa.feature.delta(mfcc)
+            d2 = librosa.feature.delta(mfcc, order=2)
+            return np.vstack([mfcc, d1, d2])
+
+        F_ref = features(y_ref)
+        F_learn = features(y_learn)
+
+        D, wp = librosa.sequence.dtw(X=F_ref, Y=F_learn, metric="cosine")
+        path_cost = D[-1,-1] / len(wp)
+        score = float(np.clip(100 * (1 - path_cost), 0, 100))
+
+        st.subheader("🔍 نتيجة المقارنة")
+        st.metric("درجة التشابه (MFCC + DTW)", f"{score:.1f} / 100")
+
+        # ===== ملاحظات تجويد مبسطة =====
+        st.subheader("📌 ملاحظات تجويد (تقديرية)")
+        # المد: مقارنة مدة التسجيل
+        dur_ref = librosa.get_duration(y_ref, sr=SR)
+        dur_learn = librosa.get_duration(y_learn, sr=SR)
+        if dur_learn < 0.8 * dur_ref:
+            st.warning("❗ المدود أقصر من المرجع (حاول مد المدود بمقدار مناسب)")
+        elif dur_learn > 1.2 * dur_ref:
+            st.warning("❗ المدود أطول من المرجع (انتبه للطول)")
+        else:
+            st.success("✅ المدود مناسبة تقريبًا")
+
+        # التفخيم/الترقيق عبر pitch (تقديري)
+        f0_ref = librosa.yin(y_ref, fmin=80, fmax=400)
+        f0_learn = librosa.yin(y_learn, fmin=80, fmax=400)
+        mean_ref = np.nanmean(f0_ref)
+        mean_learn = np.nanmean(f0_learn)
+        if np.isnan(mean_ref) or np.isnan(mean_learn):
+            st.info("⚠️ لا يمكن تقدير pitch بدقة على المقطع القصير.")
+        else:
+            if mean_learn < mean_ref - 30:
+                st.warning("❗ صوتك أعمق/أكثر تفخيمًا من المرجع")
+            elif mean_learn > mean_ref + 30:
+                st.warning("❗ صوتك أعلى/أكثر ترقيقًا من المرجع")
+            else:
+                st.success("✅ التفخيم/الترقيق مشابه للمرجع")
+
+        # غنة تقريبية - طاقة في الترددات المنخفضة
+        S_learn = np.abs(librosa.stft(y_learn, n_fft=N_FFT, hop_length=HOP))
+        low_energy = np.mean(S_learn[:20, :])
+        high_energy = np.mean(S_learn[40:, :])
+        if low_energy > high_energy * 1.2:
+            st.success("✅ الغنة واضحة")
+        else:
+            st.warning("❗ الغنة ضعيفة نسبياً")
+
+        # ===== مخارج الحروف عبر Formants (إن توفر parselmouth) =====
+        st.subheader("🔤 مقارنة مخارج الحروف (تقديري عبر formants)")
+        if PARSELMOUTH_OK:
+            try:
+                def get_mean_formants(y):
+                    snd = parselmouth.Sound(y, SR)
+                    formant = snd.to_formant_burg()
+                    f1,f2,f3 = [],[],[]
+                    for t in np.linspace(0, snd.duration, 60):
+                        try:
+                            f1.append(formant.get_value_at_time(1,t) or 0)
+                            f2.append(formant.get_value_at_time(2,t) or 0)
+                            f3.append(formant.get_value_at_time(3,t) or 0)
+                        except:
+                            continue
+                    return np.nanmean(f1), np.nanmean(f2), np.nanmean(f3)
+
+                f_ref = get_mean_formants(y_ref)
+                f_learn = get_mean_formants(y_learn)
+                labels = ["F1","F2","F3"]
+                for i, (a,b) in enumerate(zip(f_ref, f_learn)):
+                    if np.isnan(a) or np.isnan(b):
+                        st.info(f"مخرج {labels[i]}: غير متاح")
+                        continue
+                    diff = abs(a-b)
+                    if diff < 50:
+                        st.write(f"✅ {labels[i]} مطابق (فرق {diff:.1f}Hz)")
+                    elif diff < 150:
+                        st.write(f"⚠️ {labels[i]} قريب لكن يحتاج ضبط (فرق {diff:.1f}Hz)")
+                    else:
+                        st.write(f"❗ {labels[i]} مختلف بوضوح (فرق {diff:.1f}Hz)")
+            except Exception as e:
+                st.error("حدث خطأ أثناء حساب formants: " + str(e))
+        else:
+            st.info("لم يتم تنصيب parselmouth — تعطيل مقارنة مخارج الحروف. لتفعيلها: pip install parselmouth")
+
+        # ==== زر التحليل المتقدّم (DTW path + MFCC) ====
+        if st.button("🔍 تحليل متقدم (عرض مسار DTW + MFCC)"):
+            st.subheader("📈 مصفوفة DTW والمسار")
+            fig, ax = plt.subplots(figsize=(6,6))
+            im = ax.imshow(D.T, origin='lower', aspect='auto', cmap='viridis')
+            p = np.array(wp)
+            ax.plot(p[:,1], p[:,0], color='r')
+            ax.set_xlabel("إطارات المرجع")
+            ax.set_ylabel("إطارات المتعلم")
+            st.pyplot(fig)
+
+            st.subheader("📌 MFCC (المرجع)")
+            fig, ax = plt.subplots(figsize=(10,3))
+            librosa.display.specshow(F_ref[:N_MFCC], x_axis='time', sr=SR, hop_length=HOP, ax=ax, cmap='coolwarm')
+            st.pyplot(fig)
+
+            st.subheader("📌 MFCC (المتعلم)")
+            fig, ax = plt.subplots(figsize=(10,3))
+            librosa.display.specshow(F_learn[:N_MFCC], x_axis='time', sr=SR, hop_length=HOP, ax=ax, cmap='coolwarm')
+            st.pyplot(fig)
+
+    else:
+        st.info("سجّل صوتك أولاً بالضغط على زر التسجيل أعلاه.")
